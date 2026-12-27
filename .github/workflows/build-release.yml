@@ -151,8 +151,10 @@ jobs:
             --ks-key-alias "${SIGNING_KEY_ALIAS}" \
             --ks-pass env:SIGNING_KEYSTORE_PASSWORD \
             --key-pass env:SIGNING_KEY_PASSWORD \
+            --v4-signing-enabled false \
             --out "dist/${APK_NAME}" \
             build/aligned.apk
+          rm -f "dist/${APK_NAME}.idsig"
           "${BT}/apksigner" verify --verbose "dist/${APK_NAME}"
           sha256sum "dist/${APK_NAME}" > "dist/${APK_NAME}.sha256"
 
@@ -160,7 +162,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ColorOS-CornerBlocker-${{ env.VERSION_NAME }}
-          path: dist/*
+          path: |
+            dist/*.apk
+            dist/*.sha256
           retention-days: 14
 
       - name: Create GitHub Release
@@ -170,7 +174,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          gh release create "${GITHUB_REF_NAME}" dist/*.apk dist/*.sha256 \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
