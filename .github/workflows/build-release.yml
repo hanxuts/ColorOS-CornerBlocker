@@ -78,16 +78,6 @@ jobs:
             echo "APK_NAME=${APK_NAME}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Download LSPosed API 102
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build/deps
-          curl -fsSL --retry 3 -o build/deps/lsposed-api.aar \
-            "https://repo1.maven.org/maven2/io/github/libxposed/api/102.0.0/api-102.0.0.aar"
-          unzip -p build/deps/lsposed-api.aar classes.jar > build/deps/lsposed-api.jar
-          test -s build/deps/lsposed-api.jar
-
       - name: Build APK
         shell: bash
         run: |
@@ -95,7 +85,7 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           BT="${SDK_ROOT}/build-tools/35.0.0"
           ANDROID_JAR="${SDK_ROOT}/platforms/android-36/android.jar"
-          API_JAR="build/deps/lsposed-api.jar"
+          API_JAR="libs/lsposed-api-102.jar"
 
           mkdir -p build/classes build/dex build/stage/META-INF/xposed dist
 
