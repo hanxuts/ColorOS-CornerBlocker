@@ -1,0 +1,180 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "V*"
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager --install "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION_NAME="${TAG#[Vv]}"
+            if [[ ! "${VERSION_NAME}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release tag must look like V1.0.0 or v1.0.0" >&2
+              exit 1
+            fi
+            IFS=. read -r MAJOR MINOR PATCH <<< "${VERSION_NAME}"
+            VERSION_CODE=$((10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH}))
+            sed -i -E \
+              -e "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"${VERSION_CODE}\"/" \
+              -e "s/android:versionName=\"[^\"]+\"/android:versionName=\"${VERSION_NAME}\"/" \
+              AndroidManifest.xml
+            APK_NAME="ColorOS-CornerBlocker-${TAG}.apk"
+          else
+            VERSION_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -n1)"
+            VERSION_CODE="$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' AndroidManifest.xml | head -n1)"
+            APK_NAME="ColorOS-CornerBlocker-${VERSION_NAME}-${GITHUB_SHA::7}.apk"
+          fi
+          {
+            echo "VERSION_NAME=${VERSION_NAME}"
+            echo "VERSION_CODE=${VERSION_CODE}"
+            echo "APK_NAME=${APK_NAME}"
+          } >> "${GITHUB_ENV}"
+          {
+            echo "VERSION_NAME=${VERSION_NAME}"
+            echo "VERSION_CODE=${VERSION_CODE}"
+            echo "APK_NAME=${APK_NAME}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download LSPosed API 102
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/deps
+          curl -fsSL --retry 3 -o build/deps/lsposed-api.aar \
+            "https://repo1.maven.org/maven2/io/github/libxposed/api/102.0.0/api-102.0.0.aar"
+          unzip -p build/deps/lsposed-api.aar classes.jar > build/deps/lsposed-api.jar
+          test -s build/deps/lsposed-api.jar
+
+      - name: Build APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="${SDK_ROOT}/build-tools/35.0.0"
+          ANDROID_JAR="${SDK_ROOT}/platforms/android-36/android.jar"
+          API_JAR="build/deps/lsposed-api.jar"
+
+          mkdir -p build/classes build/dex build/stage/META-INF/xposed dist
+
+          "${BT}/aapt2" compile --dir res -o build/res.zip
+          "${BT}/aapt2" link \
+            -o build/base.apk \
+            -I "${ANDROID_JAR}" \
+            --manifest AndroidManifest.xml \
+            build/res.zip
+
+          mapfile -t SOURCES < <(find src -name '*.java' | sort)
+          javac -source 8 -target 8 \
+            -cp "${ANDROID_JAR}:${API_JAR}" \
+            -d build/classes \
+            "${SOURCES[@]}"
+
+          mapfile -t CLASSES < <(find build/classes -name '*.class' | sort)
+          java -cp "${BT}/lib/d8.jar" com.android.tools.r8.D8 \
+            --release \
+            --lib "${ANDROID_JAR}" \
+            --lib "${API_JAR}" \
+            --output build/dex \
+            "${CLASSES[@]}"
+
+          cp build/dex/classes.dex build/stage/classes.dex
+          cp resources/META-INF/xposed/* build/stage/META-INF/xposed/
+          cp build/base.apk build/unsigned.apk
+          (cd build/stage && zip -q -r ../unsigned.apk classes.dex META-INF)
+          "${BT}/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+      - name: Sign APK
+        shell: bash
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="${SDK_ROOT}/build-tools/35.0.0"
+
+          if [[ -n "${SIGNING_KEYSTORE_BASE64:-}" ]]; then
+            echo "${SIGNING_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/release.keystore"
+            KEYSTORE="${RUNNER_TEMP}/release.keystore"
+            : "${SIGNING_KEYSTORE_PASSWORD:?missing SIGNING_KEYSTORE_PASSWORD}"
+            : "${SIGNING_KEY_ALIAS:?missing SIGNING_KEY_ALIAS}"
+            : "${SIGNING_KEY_PASSWORD:?missing SIGNING_KEY_PASSWORD}"
+          else
+            echo "::warning::Signing secrets are not configured; using an ephemeral debug key. Configure SIGNING_* secrets for stable update signatures."
+            KEYSTORE="${RUNNER_TEMP}/debug.keystore"
+            keytool -genkeypair -keystore "${KEYSTORE}" -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=ColorOS-CornerBlocker,OU=CI,O=GitHub,C=US" >/dev/null 2>&1
+            export SIGNING_KEY_ALIAS=androiddebugkey
+            export SIGNING_KEYSTORE_PASSWORD=android
+            export SIGNING_KEY_PASSWORD=android
+          fi
+
+          "${BT}/apksigner" sign \
+            --ks "${KEYSTORE}" \
+            --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+            --ks-pass env:SIGNING_KEYSTORE_PASSWORD \
+            --key-pass env:SIGNING_KEY_PASSWORD \
+            --out "dist/${APK_NAME}" \
+            build/aligned.apk
+          "${BT}/apksigner" verify --verbose "dist/${APK_NAME}"
+          sha256sum "dist/${APK_NAME}" > "dist/${APK_NAME}.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ColorOS-CornerBlocker-${{ env.VERSION_NAME }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag
